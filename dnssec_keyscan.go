@@ -2,6 +2,7 @@ package dns
 
 import (
 	"bufio"
+	"bytes"
 	"crypto"
 	"crypto/ecdsa"
 	"crypto/ed25519"
@@ -25,6 +26,13 @@ func (k *DNSKEY) NewPrivateKey(s string) (crypto.PrivateKey, error) {
 // only used in error reporting.
 // The public key must be known, because some cryptographic algorithms embed
 // the public inside the privatekey.
+//
+// ReadPrivateKey only succeeds when the material in q and the DNSKEY record k
+// form a single usable key pair: the algorithm declared in q must equal
+// k.Algorithm, the private key material must be complete, and the public
+// parameters derived from it must match the public key in k. On any mismatch
+// or incomplete material it returns an error and leaves k and the caller's key
+// material untouched.
 func (k *DNSKEY) ReadPrivateKey(q io.Reader, file string) (crypto.PrivateKey, error) {
 	m, err := parseKey(q, file)
 	if m == nil {
@@ -36,13 +44,17 @@ func (k *DNSKEY) ReadPrivateKey(q io.Reader, file string) (crypto.PrivateKey, er
 	if m["private-key-format"] != "v1.2" && m["private-key-format"] != "v1.3" {
 		return nil, ErrPrivKey
 	}
-	// TODO(mg): check if the pubkey matches the private key
 	algoStr, _, _ := strings.Cut(m["algorithm"], " ")
 	algo, err := strconv.ParseUint(algoStr, 10, 8)
 	if err != nil {
 		return nil, ErrPrivKey
 	}
-	switch uint8(algo) {
+	// The algorithm declared by the private key material must be the same
+	// algorithm as the DNSKEY record it is being paired with.
+	if uint8(algo) != k.Algorithm {
+		return nil, ErrKeyAlg
+	}
+	switch k.Algorithm {
 	case RSASHA1, RSASHA1NSEC3SHA1, RSASHA256, RSASHA512:
 		priv, err := readPrivateKeyRSA(m)
 		if err != nil {
@@ -51,6 +63,15 @@ func (k *DNSKEY) ReadPrivateKey(q io.Reader, file string) (crypto.PrivateKey, er
 		pub := k.publicKeyRSA()
 		if pub == nil {
 			return nil, ErrKey
+		}
+		if priv.PublicKey.N.Cmp(pub.N) != 0 || priv.PublicKey.E != pub.E {
+			return nil, ErrKey
+		}
+		// Make sure the private exponent is actually the one matching the
+		// public modulus, otherwise the resulting key could not sign data
+		// that the DNSKEY can verify.
+		if err := priv.Validate(); err != nil {
+			return nil, ErrPrivKey
 		}
 		priv.PublicKey = *pub
 		return priv, nil
@@ -63,10 +84,31 @@ func (k *DNSKEY) ReadPrivateKey(q io.Reader, file string) (crypto.PrivateKey, er
 		if pub == nil {
 			return nil, ErrKey
 		}
+		if priv.D.Sign() <= 0 || priv.D.Cmp(pub.Curve.Params().N) >= 0 {
+			return nil, ErrPrivKey
+		}
+		// Re-derive the public point from the private scalar and require it
+		// to equal the point published in the DNSKEY, proving both halves
+		// belong to the same key pair.
+		x, y := pub.Curve.ScalarBaseMult(priv.D.Bytes())
+		if x == nil || x.Cmp(pub.X) != 0 || y.Cmp(pub.Y) != 0 {
+			return nil, ErrKey
+		}
 		priv.PublicKey = *pub
 		return priv, nil
 	case ED25519:
-		return readPrivateKeyED25519(m)
+		priv, err := readPrivateKeyED25519(m)
+		if err != nil {
+			return nil, err
+		}
+		pub := k.publicKeyED25519()
+		if pub == nil {
+			return nil, ErrKey
+		}
+		if !bytes.Equal(priv.Public().(ed25519.PublicKey), pub) {
+			return nil, ErrKey
+		}
+		return priv, nil
 	default:
 		return nil, ErrAlg
 	}
@@ -74,6 +116,17 @@ func (k *DNSKEY) ReadPrivateKey(q io.Reader, file string) (crypto.PrivateKey, er
 
 // Read a private key (file) string and create a public key. Return the private key.
 func readPrivateKeyRSA(m map[string]string) (*rsa.PrivateKey, error) {
+	for _, field := range []string{
+		"modulus",
+		"publicexponent",
+		"privateexponent",
+		"prime1",
+		"prime2",
+	} {
+		if _, ok := m[field]; !ok {
+			return nil, ErrPrivKey
+		}
+	}
 	p := new(rsa.PrivateKey)
 	p.Primes = []*big.Int{nil, nil}
 	for k, v := range m {
@@ -102,47 +155,45 @@ func readPrivateKeyRSA(m map[string]string) (*rsa.PrivateKey, error) {
 			// not used in Go (yet)
 		}
 	}
+	if p.PublicKey.N == nil || p.PublicKey.N.Sign() <= 0 ||
+		p.PublicKey.E <= 0 || p.D == nil || p.D.Sign() <= 0 ||
+		p.Primes[0] == nil || p.Primes[0].Sign() <= 0 ||
+		p.Primes[1] == nil || p.Primes[1].Sign() <= 0 {
+		return nil, ErrPrivKey
+	}
 	return p, nil
 }
 
 func readPrivateKeyECDSA(m map[string]string) (*ecdsa.PrivateKey, error) {
+	s, ok := m["privatekey"]
+	if !ok {
+		return nil, ErrPrivKey
+	}
+	v1, err := fromBase64([]byte(s))
+	if err != nil {
+		return nil, err
+	}
 	p := new(ecdsa.PrivateKey)
-	p.D = new(big.Int)
-	// TODO: validate that the required flags are present
-	for k, v := range m {
-		switch k {
-		case "privatekey":
-			v1, err := fromBase64([]byte(v))
-			if err != nil {
-				return nil, err
-			}
-			p.D.SetBytes(v1)
-		case "created", "publish", "activate":
-			/* not used in Go (yet) */
-		}
+	p.D = new(big.Int).SetBytes(v1)
+	if p.D.Sign() <= 0 {
+		return nil, ErrPrivKey
 	}
 	return p, nil
 }
 
 func readPrivateKeyED25519(m map[string]string) (ed25519.PrivateKey, error) {
-	var p ed25519.PrivateKey
-	// TODO: validate that the required flags are present
-	for k, v := range m {
-		switch k {
-		case "privatekey":
-			p1, err := fromBase64([]byte(v))
-			if err != nil {
-				return nil, err
-			}
-			if len(p1) != ed25519.SeedSize {
-				return nil, ErrPrivKey
-			}
-			p = ed25519.NewKeyFromSeed(p1)
-		case "created", "publish", "activate":
-			/* not used in Go (yet) */
-		}
+	s, ok := m["privatekey"]
+	if !ok {
+		return nil, ErrPrivKey
 	}
-	return p, nil
+	p1, err := fromBase64([]byte(s))
+	if err != nil {
+		return nil, err
+	}
+	if len(p1) != ed25519.SeedSize {
+		return nil, ErrPrivKey
+	}
+	return ed25519.NewKeyFromSeed(p1), nil
 }
 
 // parseKey reads a private key from r. It returns a map[string]string,
