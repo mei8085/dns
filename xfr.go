@@ -254,7 +254,9 @@ func (t *Transfer) ReadMsg() (*Msg, error) {
 
 	if tp := t.tsigProvider(); tp != nil {
 		// Need to work on the original message p, as that was used to calculate the tsig.
-		err = TsigVerifyWithProvider(p, tp, t.tsigRequestMAC, t.tsigTimersOnly)
+		// An authenticated BADTIME response is reported as *BadTime; every
+		// other message keeps the rules of TsigVerify.
+		err = tsigVerifyResponse(p, tp, t.tsigRequestMAC, t.tsigTimersOnly, uint64(time.Now().Unix()))
 		if ts := m.IsTsig(); ts != nil {
 			t.tsigRequestMAC = ts.MAC
 		}

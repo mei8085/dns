@@ -7,6 +7,7 @@ import (
 	"crypto/sha512"
 	"encoding/binary"
 	"encoding/hex"
+	"fmt"
 	"hash"
 	"strconv"
 	"strings"
@@ -227,20 +228,166 @@ func TsigVerifyWithProvider(msg []byte, provider TsigProvider, requestMAC string
 	return tsigVerify(msg, provider, requestMAC, timersOnly, uint64(time.Now().Unix()))
 }
 
+// BadTime reports the server time carried by an authenticated TSIG BADTIME
+// response. It is returned by TsigBadTime, TsigBadTimeWithProvider and by the
+// client read paths when they receive such a response.
+//
+// The server time is only reported after the MAC of the response has been
+// verified against the MAC of the request that is being answered. The TSIG
+// variables covered by that MAC include the Other Data field, so the time is
+// authenticated and bound to this request; see RFC 8945, Section 5.2.3. The
+// reported time is diagnostic information only: it is never used to change the
+// local clock.
+type BadTime struct {
+	// ServerTime is the server's clock, taken from the 48-bit Other Data
+	// field of the BADTIME response. Its authenticity rests on the verified
+	// MAC that also covers RequestMAC.
+	ServerTime time.Time
+	// ClientTime is the clock value the server echoed in the Time Signed
+	// field, i.e. the time it claims to have received from the client.
+	ClientTime time.Time
+	// Fudge is the window the server echoed from the request.
+	Fudge uint16
+	// Algorithm is the TSIG algorithm used to authenticate the response.
+	Algorithm string
+	// KeyName is the name of the TSIG key that authenticated the response.
+	KeyName string
+	// RequestMAC is the MAC of the request this response is bound to. It is
+	// the evidence that the reported time belongs to this request.
+	RequestMAC string
+	// ResponseMAC is the MAC of the BADTIME response itself.
+	ResponseMAC string
+}
+
+// Error implements the error interface.
+func (e *BadTime) Error() string {
+	return fmt.Sprintf("dns: TSIG BADTIME: server time %s, client time %s, fudge %d, key %s",
+		e.ServerTime.UTC().Format(time.RFC3339), e.ClientTime.UTC().Format(time.RFC3339), e.Fudge, e.KeyName)
+}
+
+// Unwrap returns ErrBadTime and ErrAuth, so errors.Is(err, ErrBadTime)
+// identifies an authenticated clock skew report while errors.Is(err, ErrAuth)
+// keeps classifying it as an authentication failure. Other authentication
+// failures, such as a bad MAC or an unknown key, still return their own error
+// unchanged and never match ErrBadTime.
+func (e *BadTime) Unwrap() []error { return []error{ErrBadTime, ErrAuth} }
+
+// TsigBadTime inspects a TSIG BADTIME response and returns the server time it
+// reports, authenticated against the MAC of the request it answers.
+//
+// requestMAC must be the MAC of the request (the value returned when the
+// request was signed, e.g. by TsigGenerate). It is part of the MAC input of a
+// signed error response (RFC 8945, Section 5.3.2) and is what binds the
+// reported server time to this request. Without it no trusted time can be
+// obtained and ErrBadTimeRequestMAC is returned.
+//
+// The response must be a NOTAUTH response carrying TSIG error BADTIME and a
+// non-empty MAC; anything else fails with ErrNotBadTime or ErrBadTimeUnsigned.
+// A MAC or key failure is returned unchanged, so clock skew stays distinct
+// from other authentication failures. The server time must be present as a
+// 48-bit value in the Other Data field (Other Len 6), otherwise
+// ErrBadTimeOtherLen is returned.
+//
+// The time window of the response itself is not checked: a BADTIME response
+// echoes the client's Time Signed precisely so that its own validity cannot be
+// judged by the skewed clock it reports (RFC 8945, Section 5.2.3). The MAC —
+// computed over the full TSIG variables, including the echoed time and the
+// server time, with requestMAC as the prior MAC — is what authenticates the
+// report and binds it to this request, so an old or foreign report cannot be
+// replayed. Ordinary responses and the existing TsigVerify functions are not
+// affected by this function and keep their own time validity rules. The
+// returned time is diagnostic information only; it is never used to adjust the
+// local clock.
+func TsigBadTime(msg []byte, secret, requestMAC string) (*BadTime, error) {
+	return tsigBadTime(msg, tsigHMACProvider(secret), requestMAC)
+}
+
+// TsigBadTimeWithProvider is similar to TsigBadTime, but allows for a custom TsigProvider.
+func TsigBadTimeWithProvider(msg []byte, provider TsigProvider, requestMAC string) (*BadTime, error) {
+	return tsigBadTime(msg, provider, requestMAC)
+}
+
+func tsigBadTime(msg []byte, provider TsigProvider, requestMAC string) (*BadTime, error) {
+	stripped, tsig, rcode, err := stripTsigData(msg)
+	if err != nil {
+		return nil, err
+	}
+	if rcode != RcodeNotAuth || tsig.Error != RcodeBadTime {
+		return nil, ErrNotBadTime
+	}
+
+	return badTimeFromTsig(stripped, tsig, provider, requestMAC)
+}
+
+// badTimeFromTsig authenticates the BADTIME response that has been split off
+// from the message and returns the server time it reports.
+func badTimeFromTsig(stripped []byte, tsig *TSIG, provider TsigProvider, requestMAC string) (*BadTime, error) {
+	// RFC 8945, Section 5.2.3: a BADTIME response MUST be signed. An unsigned
+	// one carries a server time that nobody vouches for.
+	if tsig.MAC == "" || tsig.MACSize == 0 {
+		return nil, ErrBadTimeUnsigned
+	}
+	// Without the request MAC the response cannot be tied to a request: any
+	// previously signed BADTIME response could be replayed.
+	if requestMAC == "" {
+		return nil, ErrBadTimeRequestMAC
+	}
+
+	// Verify the MAC over the full TSIG variables, which include the echoed
+	// Time Signed and the server time in Other Data. A successful check
+	// authenticates the server time read below and, through requestMAC, ties
+	// it to this request. There is deliberately no time-window check here: see
+	// the documentation of TsigBadTime.
+	if err := verifyTsigMAC(stripped, tsig, provider, requestMAC, false); err != nil {
+		return nil, err
+	}
+
+	serverTime, err := tsigOtherDataTime(tsig)
+	if err != nil {
+		return nil, err
+	}
+
+	return &BadTime{
+		ServerTime:  time.Unix(int64(serverTime), 0).UTC(),
+		ClientTime:  time.Unix(int64(tsig.TimeSigned), 0).UTC(),
+		Fudge:       tsig.Fudge,
+		Algorithm:   tsig.Algorithm,
+		KeyName:     CanonicalName(tsig.Hdr.Name),
+		RequestMAC:  requestMAC,
+		ResponseMAC: tsig.MAC,
+	}, nil
+}
+
+// tsigOtherDataTime interprets the Other Data field of a BADTIME response as
+// the server's current time (RFC 8945, Section 5.2.3: a 48-bit integer in a
+// 6 octet Other Len field).
+func tsigOtherDataTime(tsig *TSIG) (uint64, error) {
+	if tsig.OtherLen != 6 {
+		return 0, ErrBadTimeOtherLen
+	}
+	b, err := hex.DecodeString(tsig.OtherData)
+	if err != nil || len(b) != 6 {
+		return 0, ErrBadTimeOtherLen
+	}
+	return uint64(b[0])<<40 | uint64(b[1])<<32 | uint64(b[2])<<24 | uint64(b[3])<<16 | uint64(b[4])<<8 | uint64(b[5]), nil
+}
+
 // actual implementation of TsigVerify, taking the current time ('now') as a parameter for the convenience of tests.
 func tsigVerify(msg []byte, provider TsigProvider, requestMAC string, timersOnly bool, now uint64) error {
-	// Strip the TSIG from the incoming msg
+	// Strip the TSIG from the incoming msg. stripTsig rejects a NOTAUTH
+	// response with ErrAuth, as it always has.
 	stripped, tsig, err := stripTsig(msg)
 	if err != nil {
 		return err
 	}
+	return verifyTsigParsed(stripped, tsig, provider, requestMAC, timersOnly, now)
+}
 
-	buf, err := tsigBuffer(stripped, tsig, requestMAC, timersOnly)
-	if err != nil {
-		return err
-	}
-
-	if err := provider.Verify(buf, tsig); err != nil {
+// verifyTsigParsed verifies the MAC and the time window of a TSIG RR that has
+// already been split off from its message. It applies the same checks, in the
+// same order, as TsigVerify.
+func verifyTsigParsed(stripped []byte, tsig *TSIG, provider TsigProvider, requestMAC string, timersOnly bool, now uint64) error {
+	if err := verifyTsigMAC(stripped, tsig, provider, requestMAC, timersOnly); err != nil {
 		return err
 	}
 
@@ -257,6 +404,53 @@ func tsigVerify(msg []byte, provider TsigProvider, requestMAC string, timersOnly
 	}
 
 	return nil
+}
+
+// verifyTsigMAC verifies the MAC of a TSIG RR that has already been split off
+// from its message.
+func verifyTsigMAC(stripped []byte, tsig *TSIG, provider TsigProvider, requestMAC string, timersOnly bool) error {
+	buf, err := tsigBuffer(stripped, tsig, requestMAC, timersOnly)
+	if err != nil {
+		return err
+	}
+	return provider.Verify(buf, tsig)
+}
+
+// tsigVerifyResponse verifies the TSIG on a response to the request with MAC
+// requestMAC. Ordinary responses keep the exact rules of TsigVerify: a NOTAUTH
+// response is rejected with ErrAuth and a response outside the time window
+// with ErrTime.
+//
+// The one exception is a NOTAUTH response carrying TSIG error BADTIME. Such a
+// response is signed by the server precisely so the client can authenticate
+// the server time it reports (RFC 8945, Section 5.2.3). When it authenticates,
+// the returned error is a *BadTime that carries that time; when it does not,
+// the signature, key or time error is returned unchanged, keeping clock skew
+// distinct from every other authentication failure.
+func tsigVerifyResponse(msg []byte, provider TsigProvider, requestMAC string, timersOnly bool, now uint64) error {
+	stripped, tsig, rcode, err := stripTsigData(msg)
+	if err != nil {
+		// Keep the historical precedence: a NOTAUTH message is reported as
+		// ErrAuth even when the rest of it cannot be parsed.
+		if dh, _, herr := unpackMsgHdr(msg, 0); herr == nil && dh.Arcount != 0 && int(dh.Bits&0xF) == RcodeNotAuth {
+			return ErrAuth
+		}
+		return err
+	}
+	if rcode != RcodeNotAuth {
+		return verifyTsigParsed(stripped, tsig, provider, requestMAC, timersOnly, now)
+	}
+	if tsig.Error != RcodeBadTime {
+		return ErrAuth
+	}
+	// A BADTIME response is signed with the full TSIG variables, never with
+	// timers only, so the Other Data (and thus the server time) is covered by
+	// the MAC.
+	bt, err := badTimeFromTsig(stripped, tsig, provider, requestMAC)
+	if err != nil {
+		return err
+	}
+	return bt
 }
 
 // Create a wiredata buffer for the MAC calculation.
@@ -321,8 +515,31 @@ func tsigBuffer(msgbuf []byte, rr *TSIG, requestMAC string, timersOnly bool) ([]
 	return buf, nil
 }
 
-// Strip the TSIG from the raw message.
+// Strip the TSIG from the raw message. A NOTAUTH message is rejected with
+// ErrAuth, as before: it is an error response and not a verified answer. Use
+// stripTsigData to inspect such a response, e.g. to authenticate a BADTIME
+// server time.
 func stripTsig(msg []byte) ([]byte, *TSIG, error) {
+	// Check the header first so the error precedence (ErrNoSig before
+	// ErrAuth, both before any parsing error) stays as it has always been.
+	dh, _, err := unpackMsgHdr(msg, 0)
+	if err != nil {
+		return nil, nil, err
+	}
+	if dh.Arcount == 0 {
+		return nil, nil, ErrNoSig
+	}
+	// Rcode, see msg.go Unpack()
+	if int(dh.Bits&0xF) == RcodeNotAuth {
+		return nil, nil, ErrAuth
+	}
+
+	stripped, tsig, _, err := stripTsigData(msg)
+	return stripped, tsig, err
+}
+
+// stripTsigData is stripTsig that also reports the message header rcode.
+func stripTsigData(msg []byte) ([]byte, *TSIG, int, error) {
 	// Copied from msg.go's Unpack() Header, but modified.
 	var (
 		dh  Header
@@ -331,31 +548,27 @@ func stripTsig(msg []byte) ([]byte, *TSIG, error) {
 	off, tsigoff := 0, 0
 
 	if dh, off, err = unpackMsgHdr(msg, off); err != nil {
-		return nil, nil, err
+		return nil, nil, 0, err
 	}
+	rcode := int(dh.Bits & 0xF)
 	if dh.Arcount == 0 {
-		return nil, nil, ErrNoSig
-	}
-
-	// Rcode, see msg.go Unpack()
-	if int(dh.Bits&0xF) == RcodeNotAuth {
-		return nil, nil, ErrAuth
+		return nil, nil, rcode, ErrNoSig
 	}
 
 	for i := 0; i < int(dh.Qdcount); i++ {
 		_, off, err = unpackQuestion(msg, off)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, rcode, err
 		}
 	}
 
 	_, off, err = unpackRRslice(int(dh.Ancount), msg, off)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, rcode, err
 	}
 	_, off, err = unpackRRslice(int(dh.Nscount), msg, off)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, rcode, err
 	}
 
 	rr := new(TSIG)
@@ -364,7 +577,7 @@ func stripTsig(msg []byte) ([]byte, *TSIG, error) {
 		tsigoff = off
 		extra, off, err = UnpackRR(msg, off)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, rcode, err
 		}
 		if extra.Header().Rrtype == TypeTSIG {
 			rr = extra.(*TSIG)
@@ -375,9 +588,9 @@ func stripTsig(msg []byte) ([]byte, *TSIG, error) {
 		}
 	}
 	if rr == nil {
-		return nil, nil, ErrNoSig
+		return nil, nil, rcode, ErrNoSig
 	}
-	return msg[:tsigoff], rr, nil
+	return msg[:tsigoff], rr, rcode, nil
 }
 
 // Translate the TSIG time signed into a date. There is no

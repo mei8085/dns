@@ -194,6 +194,30 @@ request an AXFR for miek.nl. with TSIG key named "axfr." and secret
 You can now read the records from the transfer as they come in. Each envelope
 is checked with TSIG. If something is not correct an error is returned.
 
+When a server rejects a signed request because the client clock is too far off,
+it answers with a TSIG BADTIME error that carries its own time in the Other Data
+field and is signed with the request's key. A client that wants to diagnose the
+skew can ask for that time explicitly with TsigBadTime, passing the MAC of the
+request that was sent:
+
+	m := new(dns.Msg)
+	m.SetQuestion("miek.nl.", dns.TypeMX)
+	m.SetTsig("axfr.", dns.HmacSHA256, 300, time.Now().Unix())
+	wire, requestMAC, err := dns.TsigGenerate(m, secret, "", false)
+	// send wire, receive reply
+	if bt, err := dns.TsigBadTime(reply, secret, requestMAC); err != nil {
+		// no trusted server time: err tells why (see ErrBadTime* and ErrSig)
+	} else {
+		// bt.ServerTime is the authenticated server clock; bt.RequestMAC
+		// ties it to this request. Do not adjust the local clock with it.
+	}
+
+The client read paths (Conn.ReadMsg and Transfer.ReadMsg) surface an
+authenticated BADTIME response as a *BadTime error, so callers of Exchange get
+the server time through errors.As. In all cases the time is reported only after
+the response MAC verified against the request MAC, and ordinary responses keep
+the usual time-window rules.
+
 A custom TSIG implementation can be used. This requires additional code to
 perform any session establishment and signature generation/verification. The
 client must be configured with an implementation of the TsigProvider interface:

@@ -266,7 +266,9 @@ func (co *Conn) ReadMsg() (*Msg, error) {
 	}
 	if t := m.IsTsig(); t != nil {
 		// Need to work on the original message p, as that was used to calculate the tsig.
-		err = TsigVerifyWithProvider(p, co.tsigProvider(), co.tsigRequestMAC, false)
+		// This reports an authenticated BADTIME server time as a *BadTime
+		// error; every other response keeps the rules of TsigVerify.
+		err = tsigVerifyResponse(p, co.tsigProvider(), co.tsigRequestMAC, false, uint64(time.Now().Unix()))
 	}
 	return m, err
 }

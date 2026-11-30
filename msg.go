@@ -71,6 +71,38 @@ var (
 	ErrTime          error = &Error{err: "bad time"}      // ErrTime indicates a timing error in TSIG authentication.
 )
 
+// Errors reported when authenticating a TSIG BADTIME response.
+var (
+	// ErrBadTime indicates a BADTIME response whose server time was
+	// authenticated. It is wrapped by *BadTime, so errors.Is(err, ErrBadTime)
+	// identifies a trusted clock skew report. It is never returned for an
+	// unauthenticated message.
+	ErrBadTime error = &Error{err: "TSIG BADTIME (clock skew)"}
+	// ErrBadTimeUnsigned indicates a BADTIME response without a MAC; its
+	// server time cannot be authenticated.
+	ErrBadTimeUnsigned error = &badTimeError{err: "unsigned TSIG BADTIME response"}
+	// ErrBadTimeRequestMAC indicates that no request MAC was supplied to bind
+	// a BADTIME response to a request; without it a previously signed response
+	// could be replayed.
+	ErrBadTimeRequestMAC error = &badTimeError{err: "no request MAC for TSIG BADTIME response"}
+	// ErrBadTimeOtherLen indicates a BADTIME response that does not carry a
+	// 48-bit server time in its Other Data field.
+	ErrBadTimeOtherLen error = &badTimeError{err: "malformed TSIG BADTIME server time"}
+	// ErrNotBadTime indicates a message that is not a NOTAUTH response
+	// carrying TSIG error BADTIME.
+	ErrNotBadTime error = &Error{err: "not a TSIG BADTIME response"}
+)
+
+// badTimeError is an error about a BADTIME response that could not be
+// authenticated. It also classifies as ErrAuth, because an unauthenticated
+// BADTIME response is an authentication failure; a caller that only knows
+// ErrAuth keeps working unchanged.
+type badTimeError struct{ err string }
+
+func (e *badTimeError) Error() string { return "dns: " + e.err }
+
+func (e *badTimeError) Unwrap() error { return ErrAuth }
+
 // Id by default returns a 16-bit random number to be used as a message id. The
 // number is drawn from a cryptographically secure random number generator.
 // This being a variable the function can be reassigned to a custom function.
