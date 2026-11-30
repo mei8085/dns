@@ -5,6 +5,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/rsa"
+	"net"
 	"reflect"
 	"strings"
 	"testing"
@@ -977,4 +978,224 @@ func TestParseKeyReadError(t *testing.T) {
 	if m != nil {
 		t.Errorf("expected a nil map, but got %v", m)
 	}
+}
+
+// TestSignVerifyWildcardExpansion exercises the full sign -> (wildcard) expand ->
+// verify path against the RFC 4034 wildcard authentication contract: a signature
+// over *.example.org. only authenticates the names that wildcard actually covers.
+// A legitimate expansion and a plain signed name must verify, any response
+// expanded beyond the signed name's scope must be rejected, and neither the
+// record representation nor the way the signature is obtained may change that
+// conclusion. The original records must keep the name and content they had on
+// input throughout.
+func TestSignVerifyWildcardExpansion(t *testing.T) {
+	const zone = "example.org."
+
+	key := new(DNSKEY)
+	key.Hdr.Rrtype = TypeDNSKEY
+	key.Hdr.Name = zone
+	key.Hdr.Class = ClassINET
+	key.Hdr.Ttl = 14400
+	key.Flags = 256
+	key.Protocol = 3
+	key.Algorithm = ECDSAP256SHA256
+	privkey, err := key.Generate(256)
+	if err != nil {
+		t.Fatal("failure to generate private key:", err)
+	}
+	priv := privkey.(*ecdsa.PrivateKey)
+
+	// The wildcard RRset as it lives in the zone, and a plain RRset.
+	wildcard := []RR{
+		&A{Hdr: RR_Header{"*.example.org.", TypeA, ClassINET, 3600, 0}, A: net.ParseIP("192.0.2.1")},
+		&A{Hdr: RR_Header{"*.example.org.", TypeA, ClassINET, 3600, 0}, A: net.ParseIP("192.0.2.2")},
+	}
+	plain := []RR{
+		&A{Hdr: RR_Header{"www.example.org.", TypeA, ClassINET, 3600, 0}, A: net.ParseIP("192.0.2.3")},
+	}
+
+	sign := func(rrset []RR) *RRSIG {
+		t.Helper()
+		sig := new(RRSIG)
+		sig.Hdr = RR_Header{rrset[0].Header().Name, TypeRRSIG, ClassINET, 3600, 0}
+		sig.Expiration = 1296534305 // date -u '+%s' -d"2011-02-01 04:25:05"
+		sig.Inception = 1293942305  // date -u '+%s' -d"2011-01-02 04:25:05"
+		sig.KeyTag = key.KeyTag()
+		sig.SignerName = zone
+		sig.Algorithm = key.Algorithm
+		if err := sig.Sign(priv, rrset); err != nil {
+			t.Fatal("failure to sign the record:", err)
+		}
+		return sig
+	}
+
+	wildSig := sign(wildcard)
+	plainSig := sign(plain)
+
+	// The wildcard signature must commit to one label less than the owner
+	// name: the wildcard label itself is not part of the signed name count.
+	if want := uint8(CountLabel("*.example.org.") - 1); wildSig.Labels != want {
+		t.Fatalf("wildcard RRSIG Labels = %d, want %d", wildSig.Labels, want)
+	}
+	if want := uint8(CountLabel("www.example.org.")); plainSig.Labels != want {
+		t.Fatalf("plain RRSIG Labels = %d, want %d", plainSig.Labels, want)
+	}
+
+	// expand simulates a server answering with the RRset expanded to name:
+	// the owner names of the RRset and of the RRSIG become name, everything
+	// else (including the RRSIG Labels field) stays as signed. Copies are
+	// returned, the inputs are left untouched.
+	expand := func(rrset []RR, sig *RRSIG, name string) ([]RR, *RRSIG) {
+		out := make([]RR, len(rrset))
+		for i, r := range rrset {
+			out[i] = Copy(r)
+			out[i].Header().Name = name
+		}
+		s := Copy(sig).(*RRSIG)
+		s.Hdr.Name = name
+		return out, s
+	}
+
+	t.Run("legitimate wildcard expansion accepted", func(t *testing.T) {
+		for _, name := range []string{
+			"host.example.org.",
+			// RFC 4592: the asterisk matches one or more labels, so any
+			// descendant of example.org. reconstructs the same signed
+			// wildcard owner name in the RFC 4034 canonical form. Whether
+			// the closest encloser really is example.org. is proven by the
+			// NSEC/NSEC3 records, not by the RRSIG itself.
+			"a.b.example.org.",
+		} {
+			rrset, sig := expand(wildcard, wildSig, name)
+			if err := sig.Verify(key, rrset); err != nil {
+				t.Errorf("failure to validate wildcard expansion to %s: %v", name, err)
+			}
+		}
+	})
+
+	t.Run("plain name accepted", func(t *testing.T) {
+		if err := plainSig.Verify(key, plain); err != nil {
+			t.Error("failure to validate plain name:", err)
+		}
+	})
+
+	t.Run("expansion beyond signed scope rejected", func(t *testing.T) {
+		for _, name := range []string{
+			"example.org.",              // the wildcard does not cover its own parent
+			"host.other.org.",           // outside the signer name (zone) entirely
+			"other.example.com.",        // different zone altogether
+			"www.example.org.evil.com.", // the zone name as a prefix is not inside it
+		} {
+			rrset, sig := expand(wildcard, wildSig, name)
+			if err := sig.Verify(key, rrset); err == nil {
+				t.Errorf("wildcard expansion to %s verified, expected rejection", name)
+			}
+		}
+	})
+
+	t.Run("plain name cannot be expanded or renamed", func(t *testing.T) {
+		for _, name := range []string{
+			"deep.www.example.org.", // expansion of a non-wildcard signature
+			"other.example.org.",    // same label count, different owner name
+		} {
+			rrset, sig := expand(plain, plainSig, name)
+			if err := sig.Verify(key, rrset); err == nil {
+				t.Errorf("plain RRset presented as %s verified, expected rejection", name)
+			}
+		}
+	})
+
+	t.Run("legitimate expansion with tampered rdata rejected", func(t *testing.T) {
+		rrset, sig := expand(wildcard, wildSig, "host.example.org.")
+		rrset[0].(*A).A = net.ParseIP("192.0.2.99")
+		if err := sig.Verify(key, rrset); err == nil {
+			t.Error("tampered rdata verified, expected rejection")
+		}
+	})
+
+	t.Run("record representation does not change the conclusion", func(t *testing.T) {
+		// The same expanded RRset built from its string representation must
+		// verify exactly like the struct-built one.
+		_, sig := expand(wildcard, wildSig, "host.example.org.")
+		var parsed []RR
+		for _, s := range []string{
+			"host.example.org. 3600 IN A 192.0.2.1",
+			"host.example.org. 3600 IN A 192.0.2.2",
+		} {
+			r, err := NewRR(s)
+			if err != nil {
+				t.Fatal("failure to parse record:", err)
+			}
+			parsed = append(parsed, r)
+		}
+		if err := sig.Verify(key, parsed); err != nil {
+			t.Error("failure to validate string-parsed expansion:", err)
+		}
+	})
+
+	t.Run("signature from the wire does not change the conclusion", func(t *testing.T) {
+		// Pack a full response message and verify from what comes off the
+		// wire: the accept and reject conclusions must survive the round trip.
+		answer, sig := expand(wildcard, wildSig, "host.example.org.")
+		m := new(Msg)
+		m.Answer = append(append([]RR{}, answer...), sig)
+		buf, err := m.Pack()
+		if err != nil {
+			t.Fatal("failure to pack message:", err)
+		}
+		m2 := new(Msg)
+		if err := m2.Unpack(buf); err != nil {
+			t.Fatal("failure to unpack message:", err)
+		}
+		gotSig, ok := m2.Answer[len(m2.Answer)-1].(*RRSIG)
+		if !ok {
+			t.Fatalf("last answer is %T, expected *RRSIG", m2.Answer[len(m2.Answer)-1])
+		}
+		if err := gotSig.Verify(key, m2.Answer[:len(m2.Answer)-1]); err != nil {
+			t.Error("failure to validate wire-decoded expansion:", err)
+		}
+
+		// And a wire-decoded out-of-scope expansion must still be rejected.
+		bad, badSig := expand(wildcard, wildSig, "host.other.org.")
+		m.Answer = append(append([]RR{}, bad...), badSig)
+		if buf, err = m.Pack(); err != nil {
+			t.Fatal("failure to pack message:", err)
+		}
+		m2 = new(Msg)
+		if err := m2.Unpack(buf); err != nil {
+			t.Fatal("failure to unpack message:", err)
+		}
+		gotSig = m2.Answer[len(m2.Answer)-1].(*RRSIG)
+		if err := gotSig.Verify(key, m2.Answer[:len(m2.Answer)-1]); err == nil {
+			t.Error("wire-decoded out-of-scope expansion verified, expected rejection")
+		}
+	})
+
+	t.Run("original records keep their input name and content", func(t *testing.T) {
+		// Signing must not have renamed or otherwise touched the zone data.
+		for i, ip := range []string{"192.0.2.1", "192.0.2.2"} {
+			a := wildcard[i].(*A)
+			if a.Hdr.Name != "*.example.org." {
+				t.Errorf("wildcard record %d owner = %s, want *.example.org.", i, a.Hdr.Name)
+			}
+			if a.A.String() != ip {
+				t.Errorf("wildcard record %d rdata = %s, want %s", i, a.A, ip)
+			}
+		}
+		// Verifying an expansion must not canonicalize the presented records
+		// in place either: they keep the expanded name and their content.
+		rrset, sig := expand(wildcard, wildSig, "host.example.org.")
+		if err := sig.Verify(key, rrset); err != nil {
+			t.Fatal("failure to validate wildcard expansion:", err)
+		}
+		for i, ip := range []string{"192.0.2.1", "192.0.2.2"} {
+			a := rrset[i].(*A)
+			if a.Hdr.Name != "host.example.org." {
+				t.Errorf("expanded record %d owner = %s, want host.example.org.", i, a.Hdr.Name)
+			}
+			if a.A.String() != ip {
+				t.Errorf("expanded record %d rdata = %s, want %s", i, a.A, ip)
+			}
+		}
+	})
 }
